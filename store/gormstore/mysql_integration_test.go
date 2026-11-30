@@ -145,6 +145,10 @@ func TestMySQLStoreQueueCASAndDelivery(t *testing.T) {
 	}
 }
 
+func TestMySQLStoreUnDispatchTasksIfDispatchedAt(t *testing.T) {
+	testUnDispatchTasksIfDispatchedAt(t, newMySQLTestStore(t))
+}
+
 func TestMySQLStoreLockAndMembers(t *testing.T) {
 	s := newMySQLTestStore(t)
 	ctx := context.Background()

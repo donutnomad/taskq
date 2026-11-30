@@ -68,6 +68,7 @@ type Store interface {
     GetTasksWithOptions(ctx, queueName, partitionID, min, max, limit, opts) ([]*TaskRow, error)
     DispatchTask(ctx, queueName, partitionID, taskID, dispatchedAt) error
     UnDispatchTask(ctx, queueName, partitionID, taskID) error
+    UnDispatchTasksIfDispatchedAt(ctx, queueName, partitionID, dispatches) ([]int64, error)
     ResetTimedOutTasks(ctx, queueName, partitionID, opts VisibilityResetOptions) ([]int64, error)
     MinTaskIDAfter(ctx, queueName, partitionID, afterTaskID) (int64, bool, error)
     CreateTasksAndAdvanceRange(ctx, queueName, partitionID, tasks, newNextTaskID, prevRangeID) (int64, error)

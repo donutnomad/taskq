@@ -237,3 +237,19 @@ func TestDeliveryStateRejectsPreviousDelivery(t *testing.T) {
 		t.Fatalf("current delivery ack: %v", err)
 	}
 }
+
+// 两个 poller 读到同一行：先拿锁的投递成功，后拿锁的 UPDATE 本该命中 0 行却报了连接错误。后者的 dispatched_at
+// 可能与前者落在同一毫秒，不能记为待撤回，否则可见性扫描会按它撤掉仍在进行的投递。
+func TestDeliveryStateUncertainDispatchOfOutstandingTaskIsNotUndone(t *testing.T) {
+	state := newDeliveryState(0)
+	at := time.Now().Truncate(time.Millisecond)
+	state.markDispatched(&TaskRow{TaskID: 1}, at, 1)
+	state.markUndispatchPending(1, at)
+	if pending := state.takeUndispatchPending(); len(pending) != 0 {
+		t.Fatalf("pending undispatch = %v, want none for a task with a live delivery", pending)
+	}
+	state.markUndispatchPending(2, at)
+	if pending := state.takeUndispatchPending(); len(pending) != 1 || !pending[2].Equal(at) {
+		t.Fatalf("pending undispatch = %v, want task 2", pending)
+	}
+}

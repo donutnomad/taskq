@@ -93,6 +93,10 @@ type TaskStore interface {
 		taskID int64, dispatchedAt time.Time) error
 	UnDispatchTask(ctx context.Context, queueName string, partitionID int,
 		taskID int64) error
+	// UnDispatchTasksIfDispatchedAt 把 dispatched_at 仍等于给定时刻的行放回可见，返回放回的 task_id。
+	// 只撤回本进程那次结果不确定的投递：行若已被之后的投递改写过 dispatched_at，条件不成立，不动它。
+	UnDispatchTasksIfDispatchedAt(ctx context.Context, queueName string, partitionID int,
+		dispatches map[int64]time.Time) ([]int64, error)
 	ResetTimedOutTasks(ctx context.Context, queueName string, partitionID int,
 		opts VisibilityResetOptions) ([]int64, error)
 	// MinTaskIDAfter 返回分区内 task_id 大于 afterTaskID 的最小 task_id（不论是否已投递、带什么

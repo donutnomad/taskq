@@ -466,6 +466,30 @@ func (s *sqliteStore) UnDispatchTask(ctx context.Context, queueName string, part
 	return requireTestAffectedRows(res, ErrTaskNotFound)
 }
 
+func (s *sqliteStore) UnDispatchTasksIfDispatchedAt(ctx context.Context, queueName string, partitionID int, dispatches map[int64]time.Time) ([]int64, error) {
+	var returned []int64
+	for taskID, dispatchedAt := range dispatches {
+		res, err := s.db.ExecContext(
+			ctx,
+			`UPDATE tasks SET dispatched_at = NULL
+			 WHERE queue_name = ? AND partition_id = ? AND task_id = ? AND dispatched_at = ?`,
+			queueName,
+			partitionID,
+			taskID,
+			dispatchedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n > 0 {
+			returned = append(returned, taskID)
+		}
+	}
+	return returned, nil
+}
+
 func (s *sqliteStore) ResetTimedOutTasks(
 	ctx context.Context,
 	queueName string,

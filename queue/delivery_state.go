@@ -23,7 +23,10 @@ type deliveryState struct {
 	// uncertain 是 outstanding 里库中可见性不确定的任务：放回可见状态的 UPDATE 报错后任务回到 outstanding，
 	// 而 UPDATE 可能已经提交（驱动在提交后才报告取消或超时）。窗口记账把它们算作未知，照常读库；任务再次
 	// 投递、确认或离开 outstanding 时移出。
-	uncertain  map[int64]struct{}
+	uncertain map[int64]struct{}
+	// undispatch 是隐藏行的 UPDATE 报错、结果不确定的投递（task_id -> 那次的 dispatched_at）。可见性扫描按
+	// dispatched_at 条件把它们放回可见；同一行之后被成功投递或确认时移出。
+	undispatch map[int64]time.Time
 	redelivery []*TaskRow
 	acked      map[int64]bool
 
@@ -38,6 +41,7 @@ func newDeliveryState(ackLevel int64) *deliveryState {
 		ackLevel:    ackLevel,
 		outstanding: make(map[int64]*outstandingTask),
 		uncertain:   make(map[int64]struct{}),
+		undispatch:  make(map[int64]time.Time),
 		respooling:  make(map[int64]*outstandingTask),
 		acked:       make(map[int64]bool),
 	}
@@ -119,6 +123,46 @@ func (s *deliveryState) mayHaveTimedOut(now time.Time, visTimeout, slack time.Du
 	return false
 }
 
+// markUndispatchPending 记下一次结果不确定的投递。任务已由本进程的已知投递占着（outstanding、respooling、acked）时
+// 不记：这次失败的 UPDATE 本该命中 0 行，它的 dispatched_at 可能与那次成功投递落在同一毫秒，按它条件撤回会撤掉
+// 仍在进行的投递，造成重复交付。
+func (s *deliveryState) markUndispatchPending(taskID int64, dispatchAt time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.outstanding[taskID]; ok {
+		return
+	}
+	if _, ok := s.respooling[taskID]; ok {
+		return
+	}
+	if s.acked[taskID] {
+		return
+	}
+	s.undispatch[taskID] = dispatchAt
+}
+
+// takeUndispatchPending 取出全部待撤回的投递；撤回失败时调用方用 restoreUndispatchPending 放回。
+func (s *deliveryState) takeUndispatchPending() map[int64]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.undispatch) == 0 {
+		return nil
+	}
+	pending := s.undispatch
+	s.undispatch = make(map[int64]time.Time)
+	return pending
+}
+
+func (s *deliveryState) restoreUndispatchPending(pending map[int64]time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for taskID, dispatchAt := range pending {
+		if _, ok := s.undispatch[taskID]; !ok {
+			s.undispatch[taskID] = dispatchAt
+		}
+	}
+}
+
 func (s *deliveryState) markDispatched(row *TaskRow, dispatchAt time.Time, deliveryID int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -129,6 +173,7 @@ func (s *deliveryState) markDispatched(row *TaskRow, dispatchAt time.Time, deliv
 		deliveryID: deliveryID,
 	}
 	delete(s.uncertain, row.TaskID)
+	delete(s.undispatch, row.TaskID)
 	for i, pending := range s.redelivery {
 		if pending.TaskID == row.TaskID {
 			s.redelivery = append(s.redelivery[:i], s.redelivery[i+1:]...)
@@ -151,6 +196,7 @@ func (s *deliveryState) ack(taskID, deliveryID int64) error {
 
 	delete(s.outstanding, taskID)
 	delete(s.uncertain, taskID)
+	delete(s.undispatch, taskID)
 	s.acked[taskID] = true
 	s.advanceAckLevelLocked()
 	return nil

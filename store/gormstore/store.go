@@ -659,6 +659,29 @@ func (s *Store) UnDispatchTask(ctx context.Context, queueName string, partitionI
 	return nil
 }
 
+func (s *Store) UnDispatchTasksIfDispatchedAt(ctx context.Context, queueName string, partitionID int, dispatches map[int64]time.Time) ([]int64, error) {
+	var returned []int64
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		returned = returned[:0]
+		for taskID, dispatchedAt := range dispatches {
+			result := tx.Model(&taskRow{}).
+				Where("queue_name = ? AND partition_id = ? AND task_id = ? AND dispatched_at = ?", queueName, partitionID, taskID, dispatchedAt).
+				Update("dispatched_at", nil)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected > 0 {
+				returned = append(returned, taskID)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return returned, nil
+}
+
 func (s *Store) ResetTimedOutTasks(ctx context.Context, queueName string, partitionID int, opts queue.VisibilityResetOptions) ([]int64, error) {
 	cutoff := time.Now().Add(-opts.VisibilityTimeout)
 	acknowledged := make(map[int64]struct{}, len(opts.AcknowledgedIDs))

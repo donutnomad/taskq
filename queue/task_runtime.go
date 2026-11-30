@@ -74,7 +74,8 @@ func (rt *taskRuntime) dispatchTask(ctx context.Context, row *TaskRow) (*TaskRow
 	if err := ctx.Err(); err != nil {
 		return nil, "", fmt.Errorf("dispatch task %d: %w", row.TaskID, err)
 	}
-	dispatchAt := time.Now()
+	// 截到毫秒：库里的 dispatched_at 是 DATETIME(3)，结果不确定的投递要按这个值条件撤回。
+	dispatchAt := time.Now().Truncate(time.Millisecond)
 	// 不随 poll 的 ctx 取消：取消可能在 UPDATE 已提交后才被驱动报告，此时行在库里已隐藏而内存不知道
 	// 这次投递，任务要等可见性超时才重新出现。投递完成后由调用方按 ctx 决定交付还是归还租约。
 	if err := rt.pq.store.DispatchTask(
@@ -84,6 +85,11 @@ func (rt *taskRuntime) dispatchTask(ctx context.Context, row *TaskRow) (*TaskRow
 		row.TaskID,
 		dispatchAt,
 	); err != nil {
+		if !errors.Is(err, ErrTaskNotFound) {
+			// UPDATE 可能已提交（驱动在提交后才报告断连）：行已隐藏而本进程不知道这次投递。记下它，由下一次
+			// 可见性扫描按 dispatched_at 条件撤回，不等可见性超时。
+			rt.state.markUndispatchPending(row.TaskID, dispatchAt)
+		}
 		return nil, "", fmt.Errorf("dispatch task %d: %w", row.TaskID, err)
 	}
 
@@ -191,6 +197,17 @@ const visibilityClockSlack = time.Second
 func (rt *taskRuntime) resetTimedOutTasks(ctx context.Context, visTimeout time.Duration) error {
 	rt.transitionMu.Lock()
 	defer rt.transitionMu.Unlock()
+
+	if pending := rt.state.takeUndispatchPending(); len(pending) > 0 {
+		returned, err := rt.pq.store.UnDispatchTasksIfDispatchedAt(ctx, rt.pq.queueName, rt.pq.partitionID, pending)
+		if err != nil {
+			// 下一次扫描再试；本轮的超时重置照常进行。
+			rt.state.restoreUndispatchPending(pending)
+			slog.Error("queue failed to return uncertain dispatches", "queue", rt.pq.queueName, "partition_id", rt.pq.partitionID, "tasks", len(pending), "err", err)
+		} else if len(returned) > 0 {
+			rt.state.markVisible()
+		}
+	}
 
 	if !rt.state.mayHaveTimedOut(time.Now(), visTimeout, visibilityClockSlack) {
 		// 窗口里每一行都由本进程投递或确认，且没有投递早于超时线：扫描不会重置任何行。

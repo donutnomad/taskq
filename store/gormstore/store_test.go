@@ -959,6 +959,44 @@ func TestSQLiteStoreMissingTaskErrors(t *testing.T) {
 	}
 }
 
+func TestSQLiteStoreUnDispatchTasksIfDispatchedAt(t *testing.T) {
+	testUnDispatchTasksIfDispatchedAt(t, newSQLiteTestStore(t))
+}
+
+// testUnDispatchTasksIfDispatchedAt：只有 dispatched_at 仍等于给定时刻的行被放回可见；之后被别的投递改写过的行不动。
+func testUnDispatchTasksIfDispatchedAt(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.CreateTasks(ctx, []*queue.TaskRow{
+		{QueueName: "undispatch-q", PartitionID: 0, TaskID: 1, Data: []byte("a"), CreatedAt: time.Now()},
+		{QueueName: "undispatch-q", PartitionID: 0, TaskID: 2, Data: []byte("b"), CreatedAt: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := time.Now().Truncate(time.Millisecond)
+	later := first.Add(5 * time.Millisecond)
+	if err := s.DispatchTask(ctx, "undispatch-q", 0, 1, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DispatchTask(ctx, "undispatch-q", 0, 2, later); err != nil {
+		t.Fatal(err)
+	}
+	returned, err := s.UnDispatchTasksIfDispatchedAt(ctx, "undispatch-q", 0, map[int64]time.Time{1: first, 2: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(returned) != 1 || returned[0] != 1 {
+		t.Fatalf("returned = %v, want [1]", returned)
+	}
+	visible, err := s.GetTasks(ctx, "undispatch-q", 0, 0, 10, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(visible) != 1 || visible[0].TaskID != 1 {
+		t.Fatalf("visible tasks = %+v, want only task 1", visible)
+	}
+}
+
 func TestSQLiteStoreLockLifecycle(t *testing.T) {
 	s := newSQLiteTestStore(t)
 	ctx := context.Background()

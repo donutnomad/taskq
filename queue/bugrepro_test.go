@@ -50,6 +50,9 @@ func (s *rangeUpdateErrorStore) DispatchTask(context.Context, string, int, int64
 func (s *rangeUpdateErrorStore) UnDispatchTask(context.Context, string, int, int64) error {
 	return nil
 }
+func (s *rangeUpdateErrorStore) UnDispatchTasksIfDispatchedAt(context.Context, string, int, map[int64]time.Time) ([]int64, error) {
+	return nil, nil
+}
 func (s *rangeUpdateErrorStore) ResetTimedOutTasks(context.Context, string, int, VisibilityResetOptions) ([]int64, error) {
 	return nil, nil
 }

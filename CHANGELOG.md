@@ -2,6 +2,29 @@
 
 本文件记录 TaskQ 的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## 2026-11-30 结果不确定的投递由可见性扫描按条件撤回
+
+Tenuto 的端到端故障注入里，MySQL 连接在 `dispatchTask` 的 UPDATE 提交之后、驱动读应答时断开：行在库里已隐藏，
+本进程却当作没投递，任务要等可见性超时（默认 60s）才重新出现，实测 Run 停顿约 54s。
+
+### 变更
+
+- `dispatchTask` 的 UPDATE 返回 `ErrTaskNotFound` 以外的错误时，记下这次投递的 `(task_id, dispatched_at)`；
+  下一次可见性扫描（每秒一次）用 `UPDATE … SET dispatched_at = NULL WHERE task_id = ? AND dispatched_at = ?`
+  条件撤回。UPDATE 实际没提交时行一直可见，可能已被下一次 poll 投出去，条件不成立，不会撤回那次投递、造成重复交付。
+  分区易主时没撤回的行由新 owner 的可见性超时兜底。
+- 投递时刻截到毫秒，与 `DATETIME(3)` 列一致，条件比较成立。
+- 任务已由本进程的已知投递占着（outstanding、respooling、acked）时不记待撤回：两个 poller 读到同一行时，后一次本该命中 0 行的 UPDATE 若报连接错误，它的投递时刻可能与成功的那次落在同一毫秒，按它撤回会撤掉仍在进行的投递。
+- 条件撤回失败时下一秒再试，本轮的超时重置照常进行。
+- `queue.TaskStore` 新增 `UnDispatchTasksIfDispatchedAt`。自定义 store 需要实现它（`store/gormstore` 已实现）。
+
+### 测试
+
+- `queue/uncertain_dispatch_test.go`：UPDATE 已提交却报错时，任务在一次可见性扫描后可领取；UPDATE 没提交、任务已被
+  重新投递时，扫描不撤回、不重复交付。
+- `store/gormstore`：SQLite 与 MySQL（`integration` 标签）覆盖条件撤回只作用于 `dispatched_at` 相等的行；
+  MySQL 8 上另行手工验证通过。
+
 ## 2026-11-12 重试用完的错误可识别；短期限压测区分饥饿与租约丢失
 
 Tenuto 的 2 小时 soak 里，分区换主期间 Activity 的 Ack 返回 `frontend: ack: max retries exceeded`（38 次），错误不带原因，

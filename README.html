@@ -1103,6 +1103,7 @@ flowchart LR
     GetTasksWithOptions(ctx, queueName, partitionID, min, max, limit, opts) ([]*TaskRow, error)
     DispatchTask(ctx, queueName, partitionID, taskID, dispatchedAt) error
     UnDispatchTask(ctx, queueName, partitionID, taskID) error
+    UnDispatchTasksIfDispatchedAt(ctx, queueName, partitionID, dispatches) ([]int64, error)
     ResetTimedOutTasks(ctx, queueName, partitionID, opts VisibilityResetOptions) ([]int64, error)
     Close() error
 }</code></pre>
