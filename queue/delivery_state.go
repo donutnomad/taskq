@@ -20,7 +20,7 @@ type deliveryState struct {
 	outstanding map[int64]*outstandingTask
 	// respooling 中的任务正在以新 taskID 重写，新行落库前必须阻止 ackLevel 推进。
 	respooling map[int64]*outstandingTask
-	// uncertain 是 outstanding 里库中可见性不确定的任务：放回可见状态的 UPDATE 报错后任务回到 outstanding，
+	// uncertain 是 outstanding 里库中可见性不确定的任务：放回可见状态的 UPDATE（归还、可见性重置）报错后任务留在 outstanding，
 	// 而 UPDATE 可能已经提交（驱动在提交后才报告取消或超时）。窗口记账把它们算作未知，照常读库；任务再次
 	// 投递、确认或离开 outstanding 时移出。
 	uncertain map[int64]struct{}
@@ -121,6 +121,33 @@ func (s *deliveryState) mayHaveTimedOut(now time.Time, visTimeout, slack time.Du
 		}
 	}
 	return false
+}
+
+// markTimedOutUncertain 在可见性重置报错后把早于 now-visTimeout+slack 的投递记为 uncertain。
+func (s *deliveryState) markTimedOutUncertain(now time.Time, visTimeout, slack time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := now.Add(-visTimeout + slack)
+	for taskID, ot := range s.outstanding {
+		if ot.dispatchAt.Before(cutoff) {
+			s.uncertain[taskID] = struct{}{}
+			s.visibleSeq++
+		}
+	}
+}
+
+// claimedLocally 报告这一行是否由本进程占用：已投递、正在重写或已确认。可见性不确定的投递除外。
+func (s *deliveryState) claimedLocally(taskID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.uncertain[taskID]; ok {
+		return false
+	}
+	_, outstanding := s.outstanding[taskID]
+	_, respooling := s.respooling[taskID]
+	return outstanding || respooling || s.acked[taskID] || taskID <= s.ackLevel
 }
 
 // markUndispatchPending 记下一次结果不确定的投递。任务已由本进程的已知投递占着（outstanding、respooling、acked）时

@@ -31,6 +31,8 @@ func (rt *taskRuntime) setMaxReadLevel(level int64) {
 }
 
 func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskRow, string, bool, error) {
+	// skipped 是上一轮读到而本进程已占用的行。
+	var skipped int64
 	for {
 		fallbackAt := time.Now().UTC()
 		minTaskID, maxTaskID, ok := rt.state.nextReadWindow()
@@ -54,7 +56,11 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 			return nil, "", false, nil
 		}
 
-		row, token, err := rt.dispatchTask(ctx, tasks[0])
+		row, token, err := rt.dispatchTask(ctx, tasks[0], tasks[0].TaskID == skipped)
+		if errors.Is(err, errClaimedLocally) {
+			skipped = tasks[0].TaskID
+			continue
+		}
 		if errors.Is(err, ErrTaskNotFound) {
 			continue
 		}
@@ -65,7 +71,11 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 	}
 }
 
-func (rt *taskRuntime) dispatchTask(ctx context.Context, row *TaskRow) (*TaskRow, string, error) {
+// errClaimedLocally 表示读到的行已由本进程占用，没有发投递 UPDATE；调用方重新读库。
+var errClaimedLocally = errors.New("task is claimed by this process")
+
+// dispatchTask 把读到的行投递出去。reread 表示这一行上一轮已因 errClaimedLocally 跳过、重新读库后仍然可见。
+func (rt *taskRuntime) dispatchTask(ctx context.Context, row *TaskRow, reread bool) (*TaskRow, string, error) {
 	rt.transitionMu.Lock()
 	defer rt.transitionMu.Unlock()
 
@@ -73,6 +83,12 @@ func (rt *taskRuntime) dispatchTask(ctx context.Context, row *TaskRow) (*TaskRow
 	// 归还的 UPDATE；数据库变慢时这类作废的投递与归还排满这把锁，后来的 poll 也错过期限，分区上的任务一个都领不到。
 	if err := ctx.Err(); err != nil {
 		return nil, "", fmt.Errorf("dispatch task %d: %w", row.TaskID, err)
+	}
+	// 多个 poller 读到同一行时只有第一个能投递它，其余的 UPDATE 必然命中 0 行。它们在锁内各花一次往返：数据库停滞
+	// 几秒、积压与 poller 攒起来之后，每次投递要付出 poller 个数次往返，分区再也追不上到达速度。这里按内存状态跳过。
+	// 占用发生在重新读库之前，重读仍看到这一行说明它在库里确实可见（放回它的 UPDATE 已提交却报错），照常投递。
+	if !reread && rt.state.claimedLocally(row.TaskID) {
+		return nil, "", errClaimedLocally
 	}
 	// 截到毫秒：库里的 dispatched_at 是 DATETIME(3)，结果不确定的投递要按这个值条件撤回。
 	dispatchAt := time.Now().Truncate(time.Millisecond)
@@ -226,6 +242,8 @@ func (rt *taskRuntime) resetTimedOutTasks(ctx context.Context, visTimeout time.D
 		},
 	)
 	if err != nil {
+		// 重置可能已经提交：超时的投递按可见性不确定处理，poll 照常读库。
+		rt.state.markTimedOutUncertain(time.Now(), visTimeout, visibilityClockSlack)
 		return err
 	}
 	if len(taskIDs) > 0 {
