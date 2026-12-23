@@ -15,6 +15,7 @@
 ### 测试
 
 - `matching/close_race_test.go`：取分区、reconcile 与关闭并发，结束后没有残留的分区。
+- `queue/claimed_row_test.go` 的随机报错测试改在虚拟时间里运行，结果与机器负载无关。
 
 ## 2026-12-22 数据库停滞之后分区不再持续过载
 

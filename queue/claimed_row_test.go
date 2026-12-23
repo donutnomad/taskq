@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -181,67 +182,72 @@ func TestPhysicalQueue_EveryTaskIsAckedUnderRandomFaults(t *testing.T) {
 	for seed := range uint64(12) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
-			const tasks, pollers = 40, 8
-			var mu sync.Mutex
-			rng := rand.New(rand.NewPCG(seed, 1))
-			roll := func(n int) int {
-				mu.Lock()
-				defer mu.Unlock()
-				return rng.IntN(n)
-			}
-			var faults atomic.Bool
-			faults.Store(true)
-			store := &claimStore{Store: newTestStore(t)}
-			store.fault = func() (bool, bool) { return faults.Load() && roll(6) == 0, roll(2) == 0 }
-			pq := newRespoolTestQueue(t, store, 40*time.Millisecond, 0)
+			// 虚拟时间：40ms 的可见性超时与机器负载无关。
+			synctest.Test(t, func(t *testing.T) { ackEveryTaskUnderRandomFaults(t, seed) })
+		})
+	}
+}
 
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-			defer cancel()
-			var acked sync.Map
-			var left atomic.Int64
-			left.Store(tasks)
-			var wg sync.WaitGroup
-			wg.Go(func() {
-				for i := range tasks {
-					if err := pq.AddTask(ctx, fmt.Appendf(nil, "%d", i)); err != nil {
-						t.Errorf("add task: %v", err)
-					}
-				}
-			})
-			wg.Go(func() {
-				for ctx.Err() == nil && left.Load() > 0 {
-					pq.RunVisibilityScanOnce(ctx)
-					time.Sleep(10 * time.Millisecond)
-				}
-			})
-			for range pollers {
-				wg.Go(func() {
-					for ctx.Err() == nil && left.Load() > 0 {
-						row, token, ok, err := pq.TryPoll(ctx)
-						if err != nil || !ok {
-							time.Sleep(time.Millisecond)
-							continue
-						}
-						switch roll(6) {
-						case 0:
-							_ = pq.Nack(ctx, token)
-						case 1:
-							_ = pq.ReturnLease(ctx, token)
-						case 2: // 消费者崩溃，等可见性超时
-						default:
-							if pq.Ack(ctx, token) == nil {
-								if _, twice := acked.LoadOrStore(string(row.Data), true); !twice && left.Add(-1) < tasks/4 {
-									faults.Store(false)
-								}
-							}
-						}
-					}
-				})
+func ackEveryTaskUnderRandomFaults(t *testing.T, seed uint64) {
+	const tasks, pollers = 40, 8
+	var mu sync.Mutex
+	rng := rand.New(rand.NewPCG(seed, 1))
+	roll := func(n int) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return rng.IntN(n)
+	}
+	var faults atomic.Bool
+	faults.Store(true)
+	store := &claimStore{Store: newTestStore(t)}
+	store.fault = func() (bool, bool) { return faults.Load() && roll(6) == 0, roll(2) == 0 }
+	pq := newRespoolTestQueue(t, store, 40*time.Millisecond, 0)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var acked sync.Map
+	var left atomic.Int64
+	left.Store(tasks)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range tasks {
+			if err := pq.AddTask(ctx, fmt.Appendf(nil, "%d", i)); err != nil {
+				t.Errorf("add task: %v", err)
 			}
-			wg.Wait()
-			if n := left.Load(); n != 0 {
-				t.Fatalf("%d of %d tasks were never acknowledged (reads=%d wasted updates=%d)", n, tasks, store.reads.Load(), store.wasted.Load())
+		}
+	})
+	wg.Go(func() {
+		for ctx.Err() == nil && left.Load() > 0 {
+			pq.RunVisibilityScanOnce(ctx)
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	for range pollers {
+		wg.Go(func() {
+			for ctx.Err() == nil && left.Load() > 0 {
+				row, token, ok, err := pq.TryPoll(ctx)
+				if err != nil || !ok {
+					time.Sleep(time.Millisecond)
+					continue
+				}
+				switch roll(6) {
+				case 0:
+					_ = pq.Nack(ctx, token)
+				case 1:
+					_ = pq.ReturnLease(ctx, token)
+				case 2: // 消费者崩溃，等可见性超时
+				default:
+					if pq.Ack(ctx, token) == nil {
+						if _, twice := acked.LoadOrStore(string(row.Data), true); !twice && left.Add(-1) < tasks/4 {
+							faults.Store(false)
+						}
+					}
+				}
 			}
 		})
+	}
+	wg.Wait()
+	if n := left.Load(); n != 0 {
+		t.Fatalf("%d of %d tasks were never acknowledged (reads=%d wasted updates=%d)", n, tasks, store.reads.Load(), store.wasted.Load())
 	}
 }
