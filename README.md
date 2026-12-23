@@ -365,7 +365,7 @@ sequenceDiagram
     RT->>DS: outstanding → respooling
     RT->>DB: 以新 taskID 重写任务（attempt+1），同事务删除老行
     DS->>DS: 新行落库后 finishRespool，老行记 acked
-    PQ->>PQ: wakeWaiters() → 投递给等待中的 poller
+    PQ->>RT: requestDelivery() → 投递循环交给等待中的 poller
 ```
 
 > Nack 返回后任务**不再立即可 poll**：新行由 writer 异步落库，需等下一轮批量 flush 才可读。内部归还未交付的 lease（多分区 poll 竞速的败者、调用方取消）走 `ReturnLease` / `undelivered=true`，原地退回、**不消耗 attempt**。

@@ -82,6 +82,8 @@ type PhysicalQueue struct {
 	writer  *taskWriter
 	gc      *taskGC
 	visScan *visibilityScanner
+	// delivery 等待给 waiter 投递的循环结束。
+	delivery sync.WaitGroup
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -122,6 +124,7 @@ func newPhysicalQueue(
 	pq.writer = newTaskWriter(pq, info.NextTaskID, pq.onFlush)
 	pq.gc = newTaskGC(pq, pq.runtime)
 	pq.visScan = newVisibilityScanner(pq, pq.runtime)
+	pq.delivery.Go(func() { pq.runtime.runDelivery(queueCtx) })
 
 	return pq, nil
 }
@@ -149,7 +152,7 @@ func (pq *PhysicalQueue) onFlush(rows []*TaskRow) {
 	for _, row := range rows {
 		pq.runtime.setMaxReadLevel(row.TaskID)
 	}
-	pq.runtime.tryDeliverToWaiters()
+	pq.runtime.requestDelivery()
 }
 
 func (pq *PhysicalQueue) tryPoll(ctx context.Context) (*TaskRow, string, bool, error) {
@@ -190,7 +193,7 @@ func (pq *PhysicalQueue) registerWaiter(opts PollOptions, mark PollMark) (*PollW
 	if mark.pq == pq && pq.runtime.state.visibleSeqValue() == mark.seq {
 		return waiter, nil
 	}
-	pq.runtime.tryDeliverToWaiters()
+	pq.runtime.requestDelivery()
 	return waiter, nil
 }
 
@@ -203,10 +206,6 @@ type PollMark struct {
 // PollMark 在 TryPollWithOptions 之前调用，记下扫描开始时的可见性序号。
 func (pq *PhysicalQueue) PollMark() PollMark {
 	return PollMark{pq: pq, seq: pq.runtime.state.visibleSeqValue()}
-}
-
-func (pq *PhysicalQueue) wakeWaiters() {
-	pq.runtime.tryDeliverToWaiters()
 }
 
 func (pq *PhysicalQueue) ack(ctx context.Context, token string) error {
@@ -242,7 +241,7 @@ func (pq *PhysicalQueue) nack(ctx context.Context, token string) error {
 	if err := pq.runtime.nack(ctx, parsed.TaskID, parsed.DeliveryID); err != nil {
 		return err
 	}
-	pq.wakeWaiters()
+	pq.runtime.requestDelivery()
 	return nil
 }
 
@@ -264,7 +263,7 @@ func (pq *PhysicalQueue) returnLease(ctx context.Context, token string) error {
 	if err := pq.runtime.returnTask(ctx, parsed.TaskID, parsed.DeliveryID); err != nil {
 		return err
 	}
-	pq.wakeWaiters()
+	pq.runtime.requestDelivery()
 	return nil
 }
 
@@ -272,6 +271,7 @@ func (pq *PhysicalQueue) close() {
 	pq.closeOnce.Do(func() {
 		pq.cancel()
 		pq.waiters.close()
+		pq.delivery.Wait()
 		pq.writer.close()
 		pq.visScan.close()
 		pq.gc.close()
@@ -345,7 +345,7 @@ func (pq *PhysicalQueue) RegisterWaiterWithOptions(opts PollOptions) (*PollWaite
 }
 
 // RegisterWaiterAfterScan 在同一次 poll 用相同 opts 扫描过本分区之后登记 waiter。mark 是扫描前的 PollMark：
-// 之后没有任何行变为可见时不再读库，否则与 RegisterWaiterWithOptions 一样立即尝试投递。扫描失败时传零值。
+// 之后没有任何行变为可见时不再读库，否则与 RegisterWaiterWithOptions 一样请求一轮投递。扫描失败时传零值。
 //
 // 定向行在 routing deadline 到达时对普通 poller 可见，这不是状态变化：与早先登记的 waiter 一样，由可见性扫描
 // 每轮的投递尝试交给它们。

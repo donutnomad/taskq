@@ -6,14 +6,15 @@ import (
 	"time"
 )
 
-// heldDispatchStore 让第一次 DispatchTask 在 UPDATE 提交后停住，直到 release 关闭：投递方持有 transitionMu，
-// 其他状态转换在锁上排队，模拟数据库变慢时同一分区的投递与归还排成长队。
+// heldDispatchStore 让第一次 DispatchTask（holdReturn 为真时是第一次 UnDispatchTask）在 UPDATE 提交后停住，直到
+// release 关闭：调用方持有 transitionMu，其他状态转换在锁上排队，模拟数据库变慢时同一分区的投递与归还排成长队。
 type heldDispatchStore struct {
 	Store
-	held    chan struct{}
-	release chan struct{}
-	first   bool
-	// reads 收到第一次投递停住之后每次读库的完成。
+	held       chan struct{}
+	release    chan struct{}
+	first      bool
+	holdReturn bool
+	// reads 收到第一次停住之后每次读库的完成。
 	reads chan struct{}
 }
 
@@ -31,12 +32,26 @@ func (s *heldDispatchStore) DispatchTask(ctx context.Context, queueName string, 
 	if err := s.Store.DispatchTask(ctx, queueName, partitionID, taskID, dispatchedAt); err != nil {
 		return err
 	}
+	if !s.holdReturn {
+		s.hold()
+	}
+	return nil
+}
+
+func (s *heldDispatchStore) UnDispatchTask(ctx context.Context, queueName string, partitionID int, taskID int64) error {
+	err := s.Store.UnDispatchTask(ctx, queueName, partitionID, taskID)
+	if s.holdReturn {
+		s.hold()
+	}
+	return err
+}
+
+func (s *heldDispatchStore) hold() {
 	if !s.first {
 		s.first = true
 		close(s.held)
 		<-s.release
 	}
-	return nil
 }
 
 func newHeldDispatchQueue(t *testing.T) (*PhysicalQueue, *heldDispatchStore) {
@@ -66,13 +81,20 @@ func holdTransitionLock(t *testing.T, pq *PhysicalQueue, store *heldDispatchStor
 // 被调用方归还，库变慢时作废的投递与归还占满这把锁，分区上的任务一个都领不到。
 func TestPhysicalQueue_PollerThatLeftWhileQueuedDoesNotDispatch(t *testing.T) {
 	pq, store := newHeldDispatchQueue(t)
+	store.holdReturn = true
 	ctx := context.Background()
-	for _, data := range []string{"held", "late"} {
+	for _, data := range []string{"returned", "late"} {
 		if err := pq.AddTask(ctx, []byte(data)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	first := holdTransitionLock(t, pq, store)
+	_, token, ok, err := pq.TryPoll(ctx)
+	if err != nil || !ok {
+		t.Fatalf("poll ok=%v err=%v", ok, err)
+	}
+	returned := make(chan error, 1)
+	go func() { returned <- pq.ReturnLease(ctx, token) }()
+	<-store.held
 
 	lateCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
@@ -85,16 +107,18 @@ func TestPhysicalQueue_PollerThatLeftWhileQueuedDoesNotDispatch(t *testing.T) {
 	<-store.reads
 	<-lateCtx.Done()
 	close(store.release)
-	if result := <-first; result.Err != nil || string(result.Row.Data) != "held" {
-		t.Fatalf("first poll = %+v", result)
+	if err := <-returned; err != nil {
+		t.Fatal(err)
 	}
 	if result := <-late; result.Row != nil {
 		t.Fatalf("poller whose deadline passed while queued for the transition lock got %q; the lease can only be returned", result.Row.Data)
 	}
 
-	row, _, ok, err := pq.TryPoll(ctx)
-	if err != nil || !ok || string(row.Data) != "late" {
-		t.Fatalf("next poll row=%+v ok=%v err=%v, want the untouched task", row, ok, err)
+	for _, want := range []string{"returned", "late"} {
+		row, _, ok, err := pq.TryPoll(ctx)
+		if err != nil || !ok || string(row.Data) != want {
+			t.Fatalf("next poll row=%+v ok=%v err=%v, want the untouched task %q", row, ok, err, want)
+		}
 	}
 }
 

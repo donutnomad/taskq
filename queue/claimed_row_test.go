@@ -15,7 +15,7 @@ import (
 // ============================================
 // 本进程已占用的行：poll 不再为它发投递 UPDATE，也不会因为内存与库不一致而空转
 // ============================================
-// - Happy Path: 多个 poll 读到同一行，只有一条 UPDATE，其余的 poll 重新读库后领取后面的行。
+// - Happy Path: 多个 poll 读到同样的几行，每行只有一条 UPDATE，抢输的 poll 接着领取后面的行，读库次数与 poll 个数同阶。
 // - Error Case: 可见性重置已提交而驱动报错时，任务照常可领取，不论分区里有没有别的任务。
 // - Edge Case: 存储随机报错（语句已提交或没有提交）、poll 与确认、拒绝、归还、扫描并发时，每个任务最终都被确认。
 // ============================================
@@ -89,7 +89,7 @@ func (s *claimStore) ResetTimedOutTasks(ctx context.Context, queueName string, p
 	return ids, nil
 }
 
-func TestPhysicalQueue_PollsThatReadOneRowSendOneUpdate(t *testing.T) {
+func TestPhysicalQueue_PollsThatReadTheSameRowsShareThem(t *testing.T) {
 	const pollers = 12
 	store := &claimStore{Store: newTestStore(t)}
 	pq := newRespoolTestQueue(t, store, time.Minute, defaultMaxAttempts)
@@ -99,6 +99,7 @@ func TestPhysicalQueue_PollsThatReadOneRowSendOneUpdate(t *testing.T) {
 		}
 	}
 	store.sameRow = make(chan struct{}, pollers)
+	store.reads.Store(0)
 
 	var delivered sync.Map
 	var wg sync.WaitGroup
@@ -117,6 +118,10 @@ func TestPhysicalQueue_PollsThatReadOneRowSendOneUpdate(t *testing.T) {
 	wg.Wait()
 	if wasted := store.wasted.Load(); wasted != 0 {
 		t.Fatalf("%d dispatch UPDATEs matched no row, want 0", wasted)
+	}
+	// 各读一行时每轮只有一个 poll 领到任务，共 12+11+…+1 = 78 次。
+	if reads := store.reads.Load(); reads > 3*pollers {
+		t.Fatalf("%d polls took %d reads, want at most %d", pollers, reads, 3*pollers)
 	}
 }
 

@@ -32,7 +32,7 @@ func (s *respoolFailureStore) CreateTasksAndAdvanceRange(
 }
 
 // taskReadBarrierStore 在任务读取返回非空结果时挂起调用方，
-// 用来把 writer goroutine 精确地停在 onFlush → tryDeliverToWaiters 内部。
+// 用来把给等待者投递的循环停在读库上。
 type taskReadBarrierStore struct {
 	Store
 	armed   atomic.Bool
@@ -333,7 +333,7 @@ func TestPhysicalQueue_WaiterDisappearedDoesNotConsumeAttempt(t *testing.T) {
 	select {
 	case <-store.entered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("writer never reached the waiter delivery path")
+		t.Fatal("the waiter delivery never read the store")
 	}
 	if !vanishing.Cancel() {
 		t.Fatal("target waiter was already served")
@@ -362,9 +362,8 @@ func TestPhysicalQueue_WaiterDisappearedDoesNotConsumeAttempt(t *testing.T) {
 	}
 }
 
-// T9：writer goroutine 停在投递路径上、写入队列已满时，外部 Nack 必须照常返回。
-// respool 一旦改成阻塞投递，这里就会与 writer 互等而死锁。
-func TestPhysicalQueue_NackFromWriterGoroutineDoesNotDeadlock(t *testing.T) {
+// T9：给等待者投递停在读库上时，写入、登记与 Nack 照常完成：它们只请求投递，不替等待者投递。
+func TestPhysicalQueue_StalledWaiterDeliveryBlocksNoCaller(t *testing.T) {
 	base := newTestStore(t)
 	store := newTaskReadBarrierStore(base)
 	pq := newRespoolTestQueue(t, store, time.Minute, defaultMaxAttempts)
@@ -387,59 +386,45 @@ func TestPhysicalQueue_NackFromWriterGoroutineDoesNotDeadlock(t *testing.T) {
 	}
 
 	store.armed.Store(true)
-	addDone := make(chan error, 1)
+	called := make(chan error, 1)
 	go func() {
-		addDone <- pq.AddTaskWithOptions(ctx, []byte("delivery-victim"), EnqueueOptions{RoutingKey: "worker-b"})
+		called <- func() error {
+			if err := pq.AddTaskWithOptions(ctx, []byte("delivery-victim"), EnqueueOptions{RoutingKey: "worker-b"}); err != nil {
+				return err
+			}
+			<-store.entered
+			if err := pq.AddTaskWithOptions(ctx, []byte("written-meanwhile"), EnqueueOptions{RoutingKey: "worker-b"}); err != nil {
+				return err
+			}
+			if _, err := pq.registerWaiter(PollOptions{AcceptedRoutingKeys: []string{"worker-a"}}, PollMark{}); err != nil {
+				return err
+			}
+			return pq.Nack(ctx, token)
+		}()
 	}()
 	select {
-	case <-store.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("writer never reached the waiter delivery path")
-	}
-	// 屏障已经把 writer 摁在投递路径内部，之后的读取不再拦截，
-	// 否则会连 Nack 自己的 wakeWaiters 一起拦下，测不出真正的死锁边。
-	store.armed.Store(false)
-	if !vanishing.Cancel() {
-		t.Fatal("target waiter was already served")
-	}
-
-	// writer 卡在自己的投递回调里，写入队列同时被填满：
-	// 此刻 respool 无论如何都不能等待 writer。
-	for len(pq.writer.reqCh) < cap(pq.writer.reqCh) {
-		pq.writer.reqCh <- nil
-	}
-
-	nackDone := make(chan error, 1)
-	go func() { nackDone <- pq.Nack(ctx, token) }()
-	select {
-	case err := <-nackDone:
-		if err != nil {
-			t.Fatalf("nack with a blocked writer: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Nack blocked on the writer it was called from")
-	}
-
-	close(store.release)
-	select {
-	case err := <-addDone:
+	case err := <-called:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("writer never finished the delivery path")
+		t.Fatal("a write, a registration or a Nack waited for the delivery to waiters")
 	}
+	if !vanishing.Cancel() {
+		t.Fatal("target waiter was already served")
+	}
+	close(store.release)
 
-	// 两条任务都必须仍然可投递。
+	// 三条任务都必须仍然可投递。
 	seen := make(map[string]bool)
-	for range 2 {
+	for range 3 {
 		row, _, ok := awaitTestPoll(t, pq, PollOptions{AcceptedRoutingKeys: []string{"worker-b"}})
 		if !ok {
-			t.Fatalf("expected both tasks to stay deliverable, got %v", seen)
+			t.Fatalf("expected every task to stay deliverable, got %v", seen)
 		}
 		seen[string(row.Data)] = true
 	}
-	if !seen["outstanding"] || !seen["delivery-victim"] {
+	if !seen["outstanding"] || !seen["delivery-victim"] || !seen["written-meanwhile"] {
 		t.Fatalf("redelivered tasks = %v", seen)
 	}
 }

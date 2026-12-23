@@ -73,8 +73,7 @@ func (w *taskWriter) enqueue(data []byte, opts EnqueueOptions) (int64, error) {
 }
 
 // tryEnqueueRespool 非阻塞地把 respool 重写请求投入写入批次。
-// 该方法可能在 writer goroutine 自身（onFlush → tryDeliverToWaiters → nack）以及
-// transitionMu 之下被调用，因此绝不能等待任何返回 channel；队列满或已关闭时返回
+// 该方法在 transitionMu 之下被调用，因此不等待任何返回 channel；队列满或已关闭时返回
 // false，由调用方降级为原地 redelivery。
 func (w *taskWriter) tryEnqueueRespool(row *TaskRow, respoolOf int64) bool {
 	// senders.Add 必须在 stateMu 之下、且确认未关闭后进行，与 enqueue 对齐：

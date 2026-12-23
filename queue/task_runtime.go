@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,6 +15,10 @@ type taskRuntime struct {
 	state          *deliveryState
 	transitionMu   sync.Mutex
 	nextDeliveryID int64
+	// polling 是正在读库或等待投递的 poll 个数，决定一次读几行，见 tryGetTask。
+	polling atomic.Int64
+	// deliveryRequested 容量为 1，见 requestDelivery。
+	deliveryRequested chan struct{}
 	// maxAttempts 为投递次数上限，0 表示不限次数。
 	maxAttempts int
 }
@@ -23,6 +28,8 @@ func newTaskRuntime(pq *PhysicalQueue, ackLevel int64, maxAttempts int) *taskRun
 		pq:          pq,
 		state:       newDeliveryState(ackLevel),
 		maxAttempts: maxAttempts,
+
+		deliveryRequested: make(chan struct{}, 1),
 	}
 }
 
@@ -31,7 +38,9 @@ func (rt *taskRuntime) setMaxReadLevel(level int64) {
 }
 
 func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskRow, string, bool, error) {
-	// skipped 是上一轮读到而本进程已占用的行。
+	rt.polling.Add(1)
+	defer rt.polling.Add(-1)
+	// 上一轮读到的行都由本进程占用，skipped 是其中最大的 ID；没有上一轮时为 0。
 	var skipped int64
 	for {
 		fallbackAt := time.Now().UTC()
@@ -40,13 +49,15 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 			return nil, "", false, nil
 		}
 
+		// 并行读库的 poll 读到的都是最小的几行。各读一行时每轮只有一个 poll 领到任务，其余的全部重读，每次投递的
+		// 读库次数等于 poll 个数；读到 poll 个数那么多行，抢输的 poll 就能接着取后面的行。
 		tasks, err := rt.pq.store.GetTasksWithOptions(
 			ctx,
 			rt.pq.queueName,
 			rt.pq.partitionID,
 			minTaskID,
 			maxTaskID,
-			1,
+			int(min(rt.polling.Load(), maxPollReadRows)),
 			TaskQueryOptions{AcceptedRoutingKeys: opts.AcceptedRoutingKeys, RoutingFallbackAt: fallbackAt},
 		)
 		if err != nil {
@@ -56,22 +67,24 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 			return nil, "", false, nil
 		}
 
-		row, token, err := rt.dispatchTask(ctx, tasks[0], tasks[0].TaskID == skipped)
-		if errors.Is(err, errClaimedLocally) {
-			skipped = tasks[0].TaskID
-			continue
+		for _, task := range tasks {
+			row, token, err := rt.dispatchTask(ctx, task, task.TaskID <= skipped)
+			if errors.Is(err, errClaimedLocally) || errors.Is(err, ErrTaskNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, "", false, err
+			}
+			return row, token, true, nil
 		}
-		if errors.Is(err, ErrTaskNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, "", false, err
-		}
-		return row, token, true, nil
+		skipped = tasks[len(tasks)-1].TaskID
 	}
 }
 
-// errClaimedLocally 表示读到的行已由本进程占用，没有发投递 UPDATE；调用方重新读库。
+// maxPollReadRows 限制一次 poll 读取的行数：行里带着任务数据，可能有几 MiB。
+const maxPollReadRows = 10
+
+// errClaimedLocally 表示读到的行已由本进程占用，没有发投递 UPDATE；调用方取下一行，取完则重新读库。
 var errClaimedLocally = errors.New("task is claimed by this process")
 
 // dispatchTask 把读到的行投递出去。reread 表示这一行上一轮已因 errClaimedLocally 跳过、重新读库后仍然可见。
@@ -193,7 +206,7 @@ func (rt *taskRuntime) tryRespoolLocked(taskID int64, ot *outstandingTask) bool 
 		Attempt:         attempt,
 		CreatedAt:       ot.row.CreatedAt,
 	}
-	// 必须是非阻塞投递：本方法可能运行在 writer goroutine 自身。
+	// 必须是非阻塞投递：本方法持有 transitionMu，等待 writer 会挡住整个分区。
 	return rt.pq.writer.tryEnqueueRespool(next, taskID)
 }
 
@@ -299,14 +312,38 @@ func (rt *taskRuntime) ackLevel() int64 {
 	return rt.state.ackLevelValue()
 }
 
-func (rt *taskRuntime) tryDeliverToWaiters() {
+// requestDelivery 让 runDelivery 给等待者投递一轮。正在进行的一轮可能已经读过库，所以信号留到下一轮；多个信号合并成一轮。
+func (rt *taskRuntime) requestDelivery() {
+	select {
+	case rt.deliveryRequested <- struct{}{}:
+	default:
+	}
+}
+
+// runDelivery 是本分区唯一给等待者投递的循环，运行到 ctx 结束。登记等待者的 poll、归还租约的调用方和 writer 只发信号：
+// 投递要排队读库，由它们各自投递时，poll 过了期限还停在这里，writer 停住则让写入方一起等。
+func (rt *taskRuntime) runDelivery(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-rt.deliveryRequested:
+			rt.deliverToWaiters(ctx)
+		}
+	}
+}
+
+func (rt *taskRuntime) deliverToWaiters(ctx context.Context) {
 	for {
 		opts, hasWaiters := rt.pq.waiters.pollOptions()
 		if !hasWaiters {
 			return
 		}
-		row, token, ok, err := rt.tryGetTask(rt.pq.ctx, opts)
+		row, token, ok, err := rt.tryGetTask(ctx, opts)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			slog.Error("queue failed to fetch task for waiter delivery", "queue", rt.pq.queueName, "partition_id", rt.pq.partitionID, "err", err)
 			return
 		}
@@ -320,7 +357,7 @@ func (rt *taskRuntime) tryDeliverToWaiters() {
 				slog.Error("queue failed to parse internally generated task token", "queue", rt.pq.queueName, "partition_id", rt.pq.partitionID, "task_id", row.TaskID, "err", parseErr)
 				return
 			}
-			if err := rt.returnTask(rt.pq.ctx, row.TaskID, parsed.DeliveryID); err != nil {
+			if err := rt.returnTask(ctx, row.TaskID, parsed.DeliveryID); err != nil {
 				slog.Error("queue failed to return task after waiter disappeared", "queue", rt.pq.queueName, "partition_id", rt.pq.partitionID, "task_id", row.TaskID, "err", err)
 			}
 			return

@@ -34,6 +34,7 @@ func TestPollWaiterDeliveryWinsConcurrentCancellation(t *testing.T) {
 	if err := pq.AddTask(context.Background(), []byte("claimed")); err != nil {
 		t.Fatal(err)
 	}
+	<-waiter.Ready()
 	if waiter.Cancel() {
 		t.Fatal("expected completed delivery to win cancellation")
 	}
@@ -78,13 +79,39 @@ func TestPollWaiterCancellationMakesTaskImmediatelyReadable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	row, _, ok, err := pq.TryPoll(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	row, _, ok := awaitTestPoll(t, pq, PollOptions{})
 	if !ok || row == nil || string(row.Data) != "available" {
 		t.Fatalf("expected canceled waiter task to be immediately readable, got ok=%v row=%+v", ok, row)
+	}
+}
+
+// 关闭时投递已经提交而 waiter 已撤下：Close 等投递收尾、把任务放回可见状态之后才返回。进程随后退出时，下一个 owner
+// 立即能领到它，不等可见性超时。
+func TestPhysicalQueue_CloseWaitsForTheDeliveryToSettle(t *testing.T) {
+	store := &dispatchBarrierStore{Store: newTestStore(t), dispatched: make(chan struct{}), release: make(chan struct{})}
+	pq := newRespoolTestQueue(t, store, time.Minute, defaultMaxAttempts)
+	pq.RegisterWaiter()
+	if err := pq.AddTask(t.Context(), []byte("handed over")); err != nil {
+		t.Fatal(err)
+	}
+	<-store.dispatched
+
+	closed := make(chan struct{})
+	go func() {
+		pq.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a dispatched task was still unsettled")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(store.release)
+	<-closed
+
+	next := newRespoolTestQueue(t, store.Store, time.Minute, defaultMaxAttempts)
+	row, _, ok, err := next.TryPoll(t.Context())
+	if err != nil || !ok || string(row.Data) != "handed over" {
+		t.Fatalf("next owner's poll row=%+v ok=%v err=%v, want the task", row, ok, err)
 	}
 }

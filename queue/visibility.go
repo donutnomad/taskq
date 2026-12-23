@@ -21,7 +21,7 @@ func newVisibilityScanner(pq *PhysicalQueue, runtime *taskRuntime) *visibilitySc
 }
 
 func (vs *visibilityScanner) scan(ctx context.Context) {
-	defer vs.runtime.tryDeliverToWaiters()
+	defer vs.runtime.requestDelivery()
 	if err := vs.runtime.resetTimedOutTasks(ctx, vs.pq.visTimeout); err != nil {
 		slog.Error("queue visibility scan failed", "queue", vs.pq.queueName, "partition_id", vs.pq.partitionID, "err", err)
 	}

@@ -67,27 +67,14 @@ func TestWaitForQueuePollIgnoresInactiveWaiterSelectCases(t *testing.T) {
 	}
 }
 
-// GetTasksWithOptions 拦截 loser 分区的清理路径：归还租约后会同步 wakeWaiters，
-// 只要该分区挂着 waiter 就必然读一次任务表，这是归还流程内唯一可拦截的点。
-func (s *pollCleanupBarrierStore) GetTasksWithOptions(
-	ctx context.Context,
-	queueName string,
-	partitionID int,
-	minTaskID, maxTaskID int64,
-	limit int,
-	opts queue.TaskQueryOptions,
-) ([]*queue.TaskRow, error) {
-	rows, err := s.Store.GetTasksWithOptions(ctx, queueName, partitionID, minTaskID, maxTaskID, limit, opts)
-	if partitionID != s.loserPartition || !s.armed.Load() {
-		return rows, err
+// UnDispatchTask 让 loser 分区归还租约停在 UPDATE 之后，直到 release 关闭。
+func (s *pollCleanupBarrierStore) UnDispatchTask(ctx context.Context, queueName string, partitionID int, taskID int64) error {
+	err := s.Store.UnDispatchTask(ctx, queueName, partitionID, taskID)
+	if partitionID == s.loserPartition {
+		s.startOnce.Do(func() { close(s.started) })
+		<-s.release
 	}
-	s.startOnce.Do(func() { close(s.started) })
-	select {
-	case <-s.release:
-		return rows, err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return err
 }
 
 func (s *pollCleanupBarrierStore) releaseCleanup() {
@@ -439,13 +426,6 @@ func TestMatchingPollFinalizationRechecksCancellationAfterLoserCleanup(t *testin
 		}
 	}
 
-	// loser 分区挂一个 waiter，归还租约内部的 wakeWaiters 才会读任务表并撞上屏障。
-	loserWaiter, err := handles[store.loserPartition].RegisterWaiter()
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.armed.Store(true)
-
 	pollCtx, cancel := context.WithCancel(ctx)
 	resultCh := make(chan error, 1)
 	go func() {
@@ -463,10 +443,6 @@ func TestMatchingPollFinalizationRechecksCancellationAfterLoserCleanup(t *testin
 	case err := <-resultCh:
 		t.Fatalf("poll finalization returned before cleanup release: %v", err)
 	default:
-	}
-	// 归还是原地生效的，先收回 waiter，避免刚归还的任务被它顺手领走。
-	if !loserWaiter.Cancel() {
-		t.Fatal("loser waiter consumed a task during cleanup")
 	}
 	store.releaseCleanup()
 
