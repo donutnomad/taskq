@@ -2,6 +2,20 @@
 
 本文件记录 TaskQ 的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 
+## 2026-12-23 关闭之后不再新建分区
+
+`matching.Server` 停止时若有 RPC 或 reconcile 还在途中，它们可能在分区表清空之后新建分区并开始选主。这个分区没有人关闭，
+在进程存活期间一直续约分区锁，接手的节点拿不到它，分区里的任务不投递。停止后进程就退出的部署不受影响（锁 3 秒过期）；
+在同一进程里停止再启动的部署会遇到。
+
+### 变更
+
+- `partitionManager` 关闭之后，`getOrLoadPartition` 返回 `queue.ErrQueueClosed`，`reconcile` 不再加载分区。
+
+### 测试
+
+- `matching/close_race_test.go`：取分区、reconcile 与关闭并发，结束后没有残留的分区。
+
 ## 2026-12-22 数据库停滞之后分区不再持续过载
 
 数据库停滞几秒（主从切换、锁等待、网络抖动），积压与 poller 攒起来之后，分区上的 poller 都读到同一条最小的可见行，再逐个

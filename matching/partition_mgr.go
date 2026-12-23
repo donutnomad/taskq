@@ -642,6 +642,10 @@ func (pm *partitionManager) getOrLoadPartition(ctx context.Context, queueName st
 
 	// 慢路径：写锁加载
 	pm.mu.Lock()
+	if pm.ctx.Err() != nil {
+		pm.mu.Unlock()
+		return nil, queue.ErrQueueClosed
+	}
 	isOwner, err = pm.isOwner(queueName, partitionID)
 	if err != nil {
 		pm.mu.Unlock()
@@ -748,6 +752,10 @@ func (pm *partitionManager) reconcile() {
 	}
 
 	pm.mu.Lock()
+	if pm.ctx.Err() != nil {
+		pm.mu.Unlock()
+		return
+	}
 
 	// 卸载不再属于本节点的分区（本轮 resolve 失败的 queue 除外，保持现状）。
 	// 锁内只做摘除，close() 留到锁外：close() 会同步走 Offline()（DB Release，有秒级
@@ -790,6 +798,9 @@ func (pm *partitionManager) reconcile() {
 
 // close 关闭所有分区。返回前保证全部分区已关完（整体关停语义），但不持 pm.mu 等待：
 // 锁内摘除、锁外并发 close，避免关停期间把所有 RPC 堵在 pm.mu 上。
+//
+// 先取消 pm.ctx 再取 pm.mu：新建分区的一方在持有 pm.mu 时检查 pm.ctx，摘除之后不会再有新的分区。漏掉的分区没有人关闭，
+// 在进程存活期间一直续约分区锁，接手的节点拿不到它。
 func (pm *partitionManager) close() {
 	pm.cancel()
 	pm.mu.Lock()
