@@ -17,6 +17,8 @@ type taskRuntime struct {
 	nextDeliveryID int64
 	// polling 是正在读库或等待投递的 poll 个数，决定一次读几行，见 tryGetTask。
 	polling atomic.Int64
+	// rowBytes 是最近一次读到的行里最大的任务数据，还没有读到过时为 0，见 pollReadRows。
+	rowBytes atomic.Int64
 	// deliveryRequested 容量为 1，见 requestDelivery。
 	deliveryRequested chan struct{}
 	// maxAttempts 为投递次数上限，0 表示不限次数。
@@ -57,7 +59,7 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 			rt.pq.partitionID,
 			minTaskID,
 			maxTaskID,
-			int(min(rt.polling.Load(), maxPollReadRows)),
+			rt.pollReadRows(),
 			TaskQueryOptions{AcceptedRoutingKeys: opts.AcceptedRoutingKeys, RoutingFallbackAt: fallbackAt},
 		)
 		if err != nil {
@@ -67,6 +69,11 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 			return nil, "", false, nil
 		}
 
+		var rowBytes int
+		for _, task := range tasks {
+			rowBytes = max(rowBytes, len(task.Data))
+		}
+		rt.rowBytes.Store(int64(max(rowBytes, 1)))
 		for _, task := range tasks {
 			row, token, err := rt.dispatchTask(ctx, task, task.TaskID <= skipped)
 			if errors.Is(err, errClaimedLocally) || errors.Is(err, ErrTaskNotFound) {
@@ -81,8 +88,21 @@ func (rt *taskRuntime) tryGetTask(ctx context.Context, opts PollOptions) (*TaskR
 	}
 }
 
-// maxPollReadRows 限制一次 poll 读取的行数：行里带着任务数据，可能有几 MiB。
-const maxPollReadRows = 10
+const (
+	maxPollReadRows = 10
+	// maxPollReadBytes 限制一次 poll 读取的任务数据：单个任务可能有几 MiB，每个 poll 都读多行会占用大量内存。
+	maxPollReadBytes = 256 << 10
+)
+
+// pollReadRows 是一次 poll 读取的行数：正在进行的 poll 个数，按最近读到的任务大小估计不超过 maxPollReadBytes，至少一行。
+// 还不知道任务大小时读一行。
+func (rt *taskRuntime) pollReadRows() int {
+	rowBytes := rt.rowBytes.Load()
+	if rowBytes == 0 {
+		return 1
+	}
+	return int(max(min(rt.polling.Load(), maxPollReadRows, maxPollReadBytes/rowBytes), 1))
+}
 
 // errClaimedLocally 表示读到的行已由本进程占用，没有发投递 UPDATE；调用方取下一行，取完则重新读库。
 var errClaimedLocally = errors.New("task is claimed by this process")

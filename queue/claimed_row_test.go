@@ -125,6 +125,26 @@ func TestPhysicalQueue_PollsThatReadTheSameRowsShareThem(t *testing.T) {
 	}
 }
 
+// 并发 poll 占用的内存有上限：任务数据很大、或还不知道多大时一次只读一行。
+func TestPhysicalQueue_PollReadRowsFollowTheTaskSize(t *testing.T) {
+	pq := newRespoolTestQueue(t, newTestStore(t), time.Minute, defaultMaxAttempts)
+	pq.runtime.polling.Add(20)
+	if rows := pq.runtime.pollReadRows(); rows != 1 {
+		t.Fatalf("before any read a poll reads %d rows, want 1", rows)
+	}
+	for _, test := range []struct{ size, rows int }{{0, maxPollReadRows}, {1 << 10, maxPollReadRows}, {64 << 10, 4}, {1 << 20, 1}, {1 << 10, maxPollReadRows}} {
+		if err := pq.AddTask(t.Context(), make([]byte, test.size)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok, err := pq.TryPoll(t.Context()); err != nil || !ok {
+			t.Fatalf("poll ok=%v err=%v", ok, err)
+		}
+		if rows := pq.runtime.pollReadRows(); rows != test.rows {
+			t.Fatalf("after a task of %d bytes a poll reads %d rows, want %d", test.size, rows, test.rows)
+		}
+	}
+}
+
 func TestPhysicalQueue_ResetCommittedDespiteErrorStaysPollable(t *testing.T) {
 	for _, others := range []int{0, 1} {
 		t.Run(fmt.Sprintf("other tasks=%d", others), func(t *testing.T) {
